@@ -323,20 +323,6 @@ fun HomeScreen(onStartMerge: () -> Unit) {
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            IconButton(onClick = {}, modifier = Modifier.background(Color(0xFFE0E7FF), CircleShape)) {
-                Icon(Icons.Default.Menu, "Menu", tint = MaterialTheme.colorScheme.primary)
-            }
-            IconButton(onClick = {}, modifier = Modifier.background(Color(0xFFF1F5F9), CircleShape)) {
-                Icon(Icons.Default.Settings, "Settings", tint = Color.Gray)
-            }
-        }
-
-        Spacer(modifier = Modifier.height(32.dp))
-
         Text("Merge your\nfiles", fontSize = 32.sp, fontWeight = FontWeight.Bold, lineHeight = 40.sp, color = Color(0xFF0F172A))
         Text("Combine Images (JPG/PNG) & PDFs into one document.", color = Color.Gray, modifier = Modifier.padding(top = 8.dp))
 
