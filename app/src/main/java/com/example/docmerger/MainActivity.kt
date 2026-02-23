@@ -3,6 +3,7 @@ package com.example.docmerger
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.graphics.pdf.PdfDocument
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
@@ -12,6 +13,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -92,10 +94,6 @@ object PdfEngine {
     suspend fun generatePdf(context: Context, files: List<FileItem>, onProgress: (Int, String) -> Unit): ByteArray? {
         return withContext(Dispatchers.IO) {
             val doc = PdfDocument()
-            // Standard A4 point size (approx)
-            val pageWidth = 595
-            val pageHeight = 842
-            val pageInfo = PdfDocument.PageInfo.Builder(pageWidth, pageHeight, 1).create()
 
             try {
                 files.forEachIndexed { index, file ->
@@ -103,9 +101,9 @@ object PdfEngine {
                     onProgress(progress, "Processing ${file.name}...")
 
                     if (file.type == FileType.IMAGE) {
-                        processImage(context, file.uri, doc, pageInfo)
+                        processImage(context, file.uri, doc)
                     } else if (file.type == FileType.PDF) {
-                        processPdf(context, file.uri, doc, pageWidth, pageHeight)
+                        processPdf(context, file.uri, doc)
                     }
                 }
 
@@ -123,53 +121,47 @@ object PdfEngine {
         }
     }
 
-    private fun processImage(context: Context, uri: Uri, doc: PdfDocument, pageInfo: PdfDocument.PageInfo) {
+    private fun processImage(context: Context, uri: Uri, doc: PdfDocument) {
         val inputStream = context.contentResolver.openInputStream(uri)
         val bitmap = BitmapFactory.decodeStream(inputStream)
         inputStream?.close()
 
         if (bitmap != null) {
+            // Use the bitmap's original dimensions for the PDF page to preserve quality
+            val pageInfo = PdfDocument.PageInfo.Builder(bitmap.width, bitmap.height, doc.pages.size + 1).create()
             val page = doc.startPage(pageInfo)
-            val canvas = page.canvas
-
-            // Fit to page logic
-            val margin = 40f
-            val scale = Math.min(
-                (pageInfo.pageWidth - 2 * margin) / bitmap.width,
-                (pageInfo.pageHeight - 2 * margin) / bitmap.height
-            )
-
-            val scaledW = bitmap.width * scale
-            val scaledH = bitmap.height * scale
-            val left = (pageInfo.pageWidth - scaledW) / 2
-            val top = (pageInfo.pageHeight - scaledH) / 2
-
-            canvas.drawBitmap(bitmap, null,
-                android.graphics.RectF(left, top, left + scaledW, top + scaledH), null)
+            
+            // Draw image at 1:1 scale to the canvas to avoid pixelation from downsampling
+            page.canvas.drawBitmap(bitmap, 0f, 0f, null)
 
             doc.finishPage(page)
             bitmap.recycle()
         }
     }
 
-    private fun processPdf(context: Context, uri: Uri, doc: PdfDocument, reqWidth: Int, reqHeight: Int) {
-        // Native PDF Merging using PdfRenderer (Renders existing PDF pages to Bitmaps)
+    private fun processPdf(context: Context, uri: Uri, doc: PdfDocument) {
         val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return
         val renderer = PdfRenderer(pfd)
 
         for (i in 0 until renderer.pageCount) {
             val page = renderer.openPage(i)
 
-            // Create a bitmap for the page content
-            // We render at high quality (density * page size)
-            val bitmap = Bitmap.createBitmap(reqWidth, reqHeight, Bitmap.Config.ARGB_8888)
+            // Render at a higher resolution (3x) to avoid pixelation in the merged document
+            val scale = 3
+            val width = page.width * scale
+            val height = page.height * scale
+            
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            
+            val matrix = Matrix()
+            matrix.postScale(scale.toFloat(), scale.toFloat())
+            
+            page.render(bitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
 
-            // Render logic
-            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
-
-            // Add to new PDF
-            val newPageInfo = PdfDocument.PageInfo.Builder(reqWidth, reqHeight, doc.pages.size + 1).create()
+            val newPageInfo = PdfDocument.PageInfo.Builder(width, height, doc.pages.size + 1).create()
             val newPage = doc.startPage(newPageInfo)
+            
+            // Draw the high-res bitmap to the new PDF page
             newPage.canvas.drawBitmap(bitmap, 0f, 0f, null)
             doc.finishPage(newPage)
 
@@ -186,6 +178,7 @@ object PdfEngine {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme(
@@ -211,6 +204,7 @@ fun DocMergerApp() {
     var processingStep by remember { mutableIntStateOf(0) }
     var processStatus by remember { mutableStateOf("Initializing...") }
     var generatedPdfData by remember { mutableStateOf<ByteArray?>(null) }
+    var fileName by remember { mutableStateOf("Merged_Document") }
     val scope = rememberCoroutineScope()
 
     // Updated Launcher: Restrict to Images and PDF
@@ -287,10 +281,16 @@ fun DocMergerApp() {
         files.clear()
         processingStep = 0
         generatedPdfData = null
+        fileName = "Merged_Document"
         currentScreen = "home"
     }
 
-    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+    Surface(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding(),
+        color = MaterialTheme.colorScheme.background
+    ) {
         when (currentScreen) {
             "home" -> HomeScreen(onStartMerge = { addFiles() })
             "selection" -> SelectionScreen(
@@ -309,7 +309,9 @@ fun DocMergerApp() {
             "result" -> ResultScreen(
                 fileCount = files.size,
                 totalSize = generatedPdfData?.size?.toLong() ?: 0L,
-                onSave = { saveFileLauncher.launch("Merged_DocMerger_${System.currentTimeMillis()}.pdf") },
+                fileName = fileName,
+                onNameChange = { fileName = it },
+                onSave = { saveFileLauncher.launch("$fileName.pdf") },
                 onReset = { resetApp() }
             )
         }
@@ -321,7 +323,10 @@ fun DocMergerApp() {
 @Composable
 fun HomeScreen(onStartMerge: () -> Unit) {
     Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp)
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp)
+            .navigationBarsPadding()
     ) {
         Text("Merge your\nfiles", fontSize = 32.sp, fontWeight = FontWeight.Bold, lineHeight = 40.sp, color = Color(0xFF0F172A))
         Text("Combine Images (JPG/PNG) & PDFs into one document.", color = Color.Gray, modifier = Modifier.padding(top = 8.dp))
@@ -415,7 +420,11 @@ fun SelectionScreen(
             }
         }
 
-        Box(modifier = Modifier.padding(16.dp)) {
+        Box(
+            modifier = Modifier
+                .navigationBarsPadding()
+                .padding(16.dp)
+        ) {
             Button(
                 onClick = onMerge,
                 modifier = Modifier.fillMaxWidth().height(56.dp),
@@ -485,14 +494,27 @@ fun ProcessingScreen(step: Int, status: String, files: List<FileItem>) {
 }
 
 @Composable
-fun ResultScreen(fileCount: Int, totalSize: Long, onSave: () -> Unit, onReset: () -> Unit) {
+fun ResultScreen(
+    fileCount: Int,
+    totalSize: Long,
+    fileName: String,
+    onNameChange: (String) -> Unit,
+    onSave: () -> Unit,
+    onReset: () -> Unit
+) {
     val sizeStr = remember(totalSize) {
         val units = arrayOf("B", "KB", "MB")
         val digitGroups = (Math.log10(totalSize.toDouble()) / Math.log10(1024.0)).toInt().coerceAtMost(2)
         String.format("%.1f %s", totalSize / Math.pow(1024.0, digitGroups.toDouble()), units[digitGroups])
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(24.dp).background(Color.White)) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 24.dp)
+            .background(Color.White)
+            .navigationBarsPadding()
+    ) {
         Column(modifier = Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
             Box(modifier = Modifier.size(100.dp).background(Color(0xFFDCFCE7), CircleShape), contentAlignment = Alignment.Center) {
                 Icon(Icons.Default.Check, null, tint = Color(0xFF16A34A), modifier = Modifier.size(48.dp))
@@ -501,12 +523,25 @@ fun ResultScreen(fileCount: Int, totalSize: Long, onSave: () -> Unit, onReset: (
             Text("PDF Generated!", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
             Text("Your files have been processed.", textAlign = androidx.compose.ui.text.style.TextAlign.Center, color = Color.Gray, modifier = Modifier.padding(top = 8.dp))
             Spacer(modifier = Modifier.height(32.dp))
+
+            OutlinedTextField(
+                value = fileName,
+                onValueChange = onNameChange,
+                label = { Text("Document Name") },
+                modifier = Modifier.fillMaxWidth(),
+                trailingIcon = { Text(".pdf", modifier = Modifier.padding(end = 12.dp)) },
+                shape = RoundedCornerShape(16.dp),
+                singleLine = true
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
             Row(modifier = Modifier.fillMaxWidth().background(Color(0xFFF8FAFC), RoundedCornerShape(16.dp)).border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(16.dp)).padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(modifier = Modifier.size(48.dp).background(Color(0xFFFEE2E2), RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) {
                     Icon(Icons.Outlined.PictureAsPdf, null, tint = Color.Red)
                 }
                 Column(modifier = Modifier.padding(start = 16.dp)) {
-                    Text("Merged_Document.pdf", fontWeight = FontWeight.Bold)
+                    Text("$fileName.pdf", fontWeight = FontWeight.Bold, maxLines = 1)
                     Text("$sizeStr • $fileCount Files Merged", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
                 }
             }
@@ -517,7 +552,12 @@ fun ResultScreen(fileCount: Int, totalSize: Long, onSave: () -> Unit, onReset: (
                 Text("Save to Device")
             }
         }
-        TextButton(onClick = onReset, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+        TextButton(
+            onClick = onReset,
+            modifier = Modifier
+                .align(Alignment.CenterHorizontally)
+                .padding(bottom = 16.dp)
+        ) {
             Text("Start Over", color = Color.Gray)
         }
     }
